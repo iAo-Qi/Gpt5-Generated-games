@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>酷炫飞机大战（单文件）</title>
+<style>
+  html,body{height:100%;margin:0;background:#000;overflow:hidden}
+  canvas{display:block;width:100%;height:100%;}
+  #hud{position:fixed;left:12px;top:12px;color:#fff;font-family:Inter,Segoe UI,Helvetica,Arial;background:rgba(0,0,0,0.25);padding:8px 10px;border-radius:8px;backdrop-filter:blur(4px)}
+  #tip{position:fixed;right:12px;top:12px;color:#fff;font-family:Inter,Segoe UI,Helvetica,Arial;background:linear-gradient(90deg,rgba(255,255,255,0.04),rgba(255,255,255,0.02));padding:8px 10px;border-radius:8px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">WASD 移动 • 空格/点击 射击 • R 重新开始</div>
+<div id="tip">击中敌机：窗口震动 • 被敌击中：彩色晕影贴花 + 爆裂粒子</div>
+<script>
+// ==== 酷炫飞机大战（单文件）
+// 说明：保存为 .html，使用浏览器打开即可运行。作者：ChatGPT
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  let W = canvas.width = innerWidth;
+  let H = canvas.height = innerHeight;
+
+  // 设备像素比
+  const DPR = Math.max(1, window.devicePixelRatio || 1);
+  function resize(){ W = canvas.width = Math.floor(innerWidth*DPR); H = canvas.height = Math.floor(innerHeight*DPR); canvas.style.width = innerWidth+'px'; canvas.style.height = innerHeight+'px'; ctx.setTransform(DPR,0,0,DPR,0,0); }
+  addEventListener('resize', resize, {passive:true}); resize();
+
+  // 输入
+  const keys = {w:0,a:0,s:0,d:0,space:0};
+  addEventListener('keydown', e=>{ if(e.key===' '){keys.space=1;e.preventDefault()} keys[e.key?.toLowerCase()] = 1; if(e.key==='r'||e.key==='R') init(); });
+  addEventListener('keyup', e=>{ if(e.key===' '){keys.space=0;e.preventDefault()} keys[e.key?.toLowerCase()] = 0; });
+  let mouseDown = 0; addEventListener('mousedown', e=>mouseDown=1); addEventListener('mouseup', e=>mouseDown=0);
+
+  // 力学
+  const dtTarget = 1/60;
+  let last = performance.now();
+
+  // 状态
+  let player, bullets, enemies, particles, effects, score, spawnTimer, shake;
+
+  function init(){
+    player = {x: W/ (2*DPR), y: H/(1.2*DPR), r:18, speed:340, hp:3, hitCooldown:0};
+    bullets = [];
+    enemies = [];
+    particles = [];
+    effects = [];
+    score = 0;
+    spawnTimer = 0;
+    shake = {time:0,mag:0};
+  }
+
+  // 帮助：产生随机颜色渐变（用于贴花）
+  function colorfulGradient(cx, cy, radius){
+    const g = ctx.createRadialGradient(cx,cy,0,cx,cy,radius);
+    const stops = ["#ff3c7a","#ff7a3c","#ffd23c","#6cff3c","#3ce0ff","#9a3cff"];
+    for(let i=0;i<stops.length;i++) g.addColorStop(i/(stops.length-1), stops[i]);
+    return g;
+  }
+
+  // 粒子
+  function spawnParticle(x,y,opts={}){
+    const angle = (opts.angle!==undefined)?opts.angle:(Math.random()*Math.PI*2);
+    const speed = (opts.speed!==undefined)?opts.speed:(50+Math.random()*220);
+    particles.push({x,y,vx:Math.cos(angle)*speed, vy:Math.sin(angle)*speed, life:opts.life||0.6, maxLife:opts.life||0.6, size:opts.size||2 + Math.random()*4, col:opts.col||`hsl(${Math.random()*360},90%,60%)`});
+  }
+
+  // 敌机
+  function spawnEnemy(){
+    const w = 28 + Math.random()*36;
+    const x = 40 + Math.random()*(innerWidth - 80);
+    const y = -40;
+    const hp = 1 + (Math.random()<0.12?2:0);
+    enemies.push({x,y,w,h: w*0.6, hp, speed: 50+Math.random()*90, rot: Math.random()*Math.PI*2, sinOff: Math.random()*1000});
+  }
+
+  // 撞检测
+  function rectCircleOverlap(cx,cy,cr, rx,ry,rw,rh){
+    // rectangle rx,ry center? We'll treat rx,ry as center
+    const dx = Math.abs(cx - rx);
+    const dy = Math.abs(cy - ry);
+    if (dx > (rw/2 + cr)) return false;
+    if (dy > (rh/2 + cr)) return false;
+    if (dx <= (rw/2)) return true;
+    if (dy <= (rh/2)) return true;
+    const dx2 = dx - rw/2; const dy2 = dy - rh/2;
+    return (dx2*dx2 + dy2*dy2 <= cr*cr);
+  }
+
+  // 窗口震动（模拟）
+  function triggerShake(mag=12, time=260){ shake.time = time; shake.mag = Math.max(shake.mag, mag); }
+  function applyShake(){ if(shake.time>0){ const t = shake.time; const pct = t/260; const cur = shake.mag * pct; const dx = (Math.random()*2-1)*cur; const dy = (Math.random()*2-1)*cur; document.body.style.transform = `translate(${dx}px,${dy}px)`; } else { document.body.style.transform = '';} }
+
+  // 被击中屏幕贴花效果
+  // 使用一个淡出的大径向渐变覆盖，配合混合模式
+  function makeDecal(x,y){
+    effects.push({type:'decal', x,y, life:0.75, maxLife:0.75, radius: Math.max(innerWidth,innerHeight)*0.28});
+  }
+
+  // 子弹与玩家行为
+  let shootTimer = 0;
+  function update(dt){
+    // 玩家移动
+    const mvx = (keys.a?-1:0) + (keys.d?1:0);
+    const mvy = (keys.w?-1:0) + (keys.s?1:0);
+    const len = Math.hypot(mvx,mvy) || 1;
+    player.x += (mvx/len) * player.speed * dt;
+    player.y += (mvy/len) * player.speed * dt;
+    player.x = Math.max(20, Math.min(innerWidth-20, player.x));
+    player.y = Math.max(20, Math.min(innerHeight-20, player.y));
+    if(player.hitCooldown>0) player.hitCooldown-=dt;
+
+    // 射击
+    shootTimer -= dt;
+    if((keys.space || mouseDown) && shootTimer<=0){
+      shootTimer = 0.08; // 射速
+      bullets.push({x:player.x, y:player.y-22, vx:0, vy:-700, life:1.6, col:'#a8ffef'});
+      bullets.push({x:player.x-10, y:player.y-18, vx:-30, vy:-680, life:1.6, col:'#8ad1ff'});
+      bullets.push({x:player.x+10, y:player.y-18, vx:30, vy:-680, life:1.6, col:'#ff9ad1'});
+      // 发射粒子
+      for(let i=0;i<6;i++) spawnParticle(player.x, player.y+8, {angle:Math.PI+ (Math.random()-0.5)*0.6, speed: 100+Math.random()*160, life:0.25, size:1.2});
+    }
+
+    // 子弹更新
+    for(let i=bullets.length-1;i>=0;i--){
+      const b = bullets[i]; b.x += b.vx*dt; b.y += b.vy*dt; b.life -= dt; if(b.life<=0 || b.y<-40) bullets.splice(i,1);
+    }
+
+    // 敌人生成
+    spawnTimer -= dt;
+    if(spawnTimer<=0){ spawnTimer = 0.35 + Math.random()*0.6; spawnEnemy(); }
+
+    // 敌人更新
+    for(let i=enemies.length-1;i>=0;i--){
+      const e = enemies[i]; e.y += e.speed*dt; e.rot += dt*1.4; e.x += Math.sin((performance.now()/1000)+e.sinOff)*20*dt;
+      if(e.y > innerHeight + 80) enemies.splice(i,1);
+      // 被子弹击中
+      for(let j=bullets.length-1;j>=0;j--){
+        const b = bullets[j];
+        if(rectCircleOverlap(b.x,b.y,4, e.x, e.y, e.w, e.h)){
+          bullets.splice(j,1);
+          e.hp -= 1;
+          // 爆裂粒子与光
+          for(let k=0;k<14;k++) spawnParticle(b.x, b.y, {speed:80+Math.random()*260, life:0.5+Math.random()*0.6, size:2+Math.random()*3});
+          // 窗口震动
+          triggerShake(10 + Math.random()*8, 220 + Math.random()*120);
+          // 击中光环
+          effects.push({type:'hitflash', x:e.x, y:e.y, life:0.35, maxLife:0.35, radius: 18 + Math.random()*40});
+          if(e.hp<=0){
+            // 爆炸特效
+            for(let k=0;k<40;k++) spawnParticle(e.x, e.y, {speed:80+Math.random()*360, life:0.6+Math.random()*0.9, size:2+Math.random()*4});
+            score += 100; enemies.splice(i,1);
+          }
+          break;
+        }
+      }
+
+      // 碰到玩家
+      if(player.hitCooldown<=0 && rectCircleOverlap(player.x, player.y, player.r-4, e.x, e.y, e.w, e.h)){
+        player.hp -= 1; player.hitCooldown = 0.8; // 无敌帧
+        // 被击中产生彩色贴花
+        makeDecal(player.x, player.y);
+        // 大范围粒子
+        for(let k=0;k<60;k++) spawnParticle(player.x, player.y, {speed:100+Math.random()*360, life:0.6+Math.random()*1.4, size:2+Math.random()*5});
+        triggerShake(24, 420);
+        if(player.hp<=0){
+          // 大爆炸并重置
+          for(let k=0;k<120;k++) spawnParticle(player.x, player.y, {speed:120+Math.random()*480, life:0.8+Math.random()*1.2, size:2+Math.random()*6});
+          init();
+        }
+      }
+    }
+
+    // 粒子更新
+    for(let i=particles.length-1;i>=0;i--){
+      const p = particles[i];
+      p.vy += 300*dt * 0.3; // 重力
+      p.x += p.vx*dt; p.y += p.vy*dt; p.life -= dt; if(p.life<=0) particles.splice(i,1);
+    }
+
+    // effects 更新
+    for(let i=effects.length-1;i>=0;i--){ const ef = effects[i]; ef.life -= dt; if(ef.life<=0) effects.splice(i,1); }
+
+    // shake 时间递减
+    shake.time = Math.max(0, shake.time - dt*1000);
+    shake.mag = Math.max(0, shake.mag - dt*40);
+  }
+
+  function draw(){
+    // 背景 - 动态渐变 + 星域 + 流光
+    ctx.clearRect(0,0,innerWidth,innerHeight);
+    // 背景渐变
+    const g = ctx.createLinearGradient(0,0,innerWidth,innerHeight);
+    g.addColorStop(0, '#03021a'); g.addColorStop(0.4,'#07102b'); g.addColorStop(1,'#001a13'); ctx.fillStyle = g; ctx.fillRect(0,0,innerWidth,innerHeight);
+
+    // 运动背景光纹
+    const t = performance.now()*0.0004;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for(let i=0;i<6;i++){
+      const sx = (Math.sin(t* (1+i*0.2) + i)*innerWidth*0.5 + innerWidth*0.5);
+      const sy = (Math.cos(t* (1.3+i*0.1) + i)*innerHeight*0.5 + innerHeight*0.5);
+      const rg = ctx.createRadialGradient(sx, sy, 0, sx, sy, innerWidth*0.6);
+      rg.addColorStop(0, `rgba(80,${30+i*30},${180-i*30},${0.06})`);
+      rg.addColorStop(1, 'rgba(0,0,0,0)'); ctx.fillStyle = rg; ctx.fillRect(0,0,innerWidth,innerHeight);
+    }
+    ctx.restore();
+
+    // 星点
+    ctx.save(); ctx.globalAlpha = 0.9; for(let i=0;i<80;i++){ const x = (i*47*1.3 + (t*100 + i*3))%innerWidth; const y = (i*31 + Math.sin(t*2 + i)*20)%innerHeight; ctx.fillStyle = 'rgba(255,255,255,'+(0.07+Math.abs(Math.sin((i+t)*1.2))*0.14)+')'; ctx.fillRect(x,y,1.5,1.5);} ctx.restore();
+
+    // 子弹
+    ctx.save(); ctx.globalCompositeOperation='lighter'; for(const b of bullets){
+      const rad = 5; const grad = ctx.createRadialGradient(b.x,b.y,0,b.x,b.y,rad*3);
+      grad.addColorStop(0,b.col); grad.addColorStop(1,'rgba(255,255,255,0)'); ctx.fillStyle = grad; ctx.beginPath(); ctx.arc(b.x,b.y,rad,0,Math.PI*2); ctx.fill();
+    } ctx.restore();
+
+    // 敌机
+    for(const e of enemies){
+      ctx.save(); ctx.translate(e.x,e.y); ctx.rotate(Math.sin(performance.now()/600 + e.sinOff)*0.25 + Math.sin(e.rot)*0.02);
+      // 机体光晕
+      ctx.globalCompositeOperation = 'lighter';
+      const rg = ctx.createRadialGradient(0,0,0,0,0,e.w*1.6);
+      rg.addColorStop(0,'rgba(255,120,80,0.28)'); rg.addColorStop(0.6,'rgba(120,180,255,0.06)'); rg.addColorStop(1,'rgba(0,0,0,0)'); ctx.fillStyle = rg; ctx.fillRect(-e.w*1.6,-e.w*1.6,e.w*3.2,e.w*3.2);
+      // 机身
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.fillStyle = `hsl(${(performance.now()/20+e.x)%360},70%,40%)`;
+      roundRect(ctx, -e.w/2, -e.h/2, e.w, e.h, 6); ctx.fill();
+      // 装甲线
+      ctx.strokeStyle = 'rgba(255,255,255,0.06)'; ctx.lineWidth=1; roundRect(ctx, -e.w/2+2, -e.h/2+2, e.w-4, e.h-4,4); ctx.stroke();
+      ctx.restore();
+    }
+
+    // 玩家
+    ctx.save(); ctx.translate(player.x, player.y);
+    // 引擎尾焰
+    const flameG = ctx.createRadialGradient(0,18,0,0,18,60); flameG.addColorStop(0,'rgba(255,200,90,0.9)'); flameG.addColorStop(0.5,'rgba(255,80,140,0.28)'); flameG.addColorStop(1,'rgba(0,0,0,0)'); ctx.fillStyle = flameG; ctx.beginPath(); ctx.ellipse(0,22,12,18,0,0,Math.PI*2); ctx.fill();
+    // 飞机主体
+    ctx.globalCompositeOperation='lighter'; ctx.shadowBlur = 18; ctx.shadowColor = 'rgba(120,200,255,0.6)';
+    ctx.fillStyle = 'linear-gradient';
+    // 画三角形飞船
+    ctx.beginPath(); ctx.moveTo(0,-18); ctx.lineTo(-14,14); ctx.lineTo(14,14); ctx.closePath();
+    ctx.fillStyle = '#bffcff'; ctx.fill(); ctx.strokeStyle='rgba(255,255,255,0.25)'; ctx.lineWidth=1; ctx.stroke();
+    // 舷灯
+    ctx.globalCompositeOperation='lighter'; for(let i=-1;i<=1;i+=2){ const lx = i*9; const ly=-2; const lg = ctx.createRadialGradient(lx,ly,0,lx,ly,8); lg.addColorStop(0,'rgba(255,255,255,0.96)'); lg.addColorStop(1,'rgba(255,255,255,0)'); ctx.fillStyle=lg; ctx.beginPath(); ctx.arc(lx,ly,6,0,Math.PI*2); ctx.fill(); }
+    ctx.restore();
+
+    // 粒子绘制
+    ctx.save(); ctx.globalCompositeOperation='lighter'; for(const p of particles){ const alpha = Math.max(0, p.life/p.maxLife); ctx.globalAlpha = alpha; ctx.fillStyle = p.col; ctx.beginPath(); ctx.arc(p.x,p.y, p.size * (0.6+alpha*0.9),0,Math.PI*2); ctx.fill(); } ctx.restore();
+
+    // effects 绘制
+    for(const ef of effects){
+      if(ef.type==='hitflash'){
+        const progress = 1 - ef.life/ef.maxLife; const rad = ef.radius * (1 + progress*2);
+        ctx.save(); ctx.globalCompositeOperation='lighter'; const g2 = ctx.createRadialGradient(ef.x,ef.y,0,ef.x,ef.y,rad);
+        g2.addColorStop(0,'rgba(255,255,255,0.9)'); g2.addColorStop(0.2,'rgba(255,200,90,0.25)'); g2.addColorStop(1,'rgba(0,0,0,0)'); ctx.fillStyle = g2; ctx.beginPath(); ctx.arc(ef.x,ef.y, rad,0,Math.PI*2); ctx.fill(); ctx.restore();
+      }
+      if(ef.type==='decal'){
+        const p = 1 - ef.life/ef.maxLife; const a = Math.max(0, Math.sin((1-p)*Math.PI))*0.9 * (1-p);
+        ctx.save(); ctx.globalCompositeOperation = 'overlay'; ctx.globalAlpha = a;
+        const grad = ctx.createRadialGradient(ef.x, ef.y, 0, ef.x, ef.y, ef.radius);
+        grad.addColorStop(0, 'rgba(255,255,255,0.0)'); grad.addColorStop(0.1, 'rgba(255,255,255,0.02)');
+        grad.addColorStop(0.3, 'rgba(255,120,170,0.06)'); grad.addColorStop(0.6, 'rgba(80,200,255,0.04)'); grad.addColorStop(1, 'rgba(0,0,0,0)');
+        // 多层晕影：同时绘制彩色渐变贴花
+        ctx.fillStyle = grad; ctx.fillRect(ef.x-ef.radius, ef.y-ef.radius, ef.radius*2, ef.radius*2);
+        ctx.globalCompositeOperation = 'lighter';
+        const cg = colorfulGradient(ef.x, ef.y, ef.radius);
+        ctx.globalAlpha = 0.6 * (1-p);
+        ctx.fillStyle = cg; ctx.beginPath(); ctx.arc(ef.x, ef.y, ef.radius*(0.6 + p*0.7), 0, Math.PI*2); ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    // HUD
+    ctx.save(); ctx.fillStyle='rgba(255,255,255,0.9)'; ctx.font='16px Arial'; ctx.fillText('得分: '+score, 12, 22); ctx.fillText('生命: '+player.hp, 12, 42); ctx.restore();
+
+    // 小屏幕滤镜（模拟扫描线 + 轻微色差）
+    ctx.save(); ctx.globalCompositeOperation='overlay'; ctx.globalAlpha=0.06; for(let y=0;y<innerHeight;y+=3){ ctx.fillStyle = `rgba(255,255,255,${0.01 + 0.01*Math.sin((y+performance.now()*0.03)*0.06)})`; ctx.fillRect(0,y,innerWidth,1); } ctx.restore();
+  }
+
+  // 小工具
+  function roundRect(ctx,x,y,w,h,r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
+
+  // 主循环
+  function loop(){
+    const now = performance.now(); const dt = Math.min(0.05, (now-last)/1000); last = now;
+    update(dt);
+    draw();
+    applyShake();
+    requestAnimationFrame(loop);
+  }
+
+  // 初始化并运行
+  init(); loop();
+
+  // 鼠标也能射击并移动朝向
+  addEventListener('mousemove', e=>{ /* future: 增加指向性 */ });
+
+})();
+</script>
+</body>
+</html>
